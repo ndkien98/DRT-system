@@ -1,0 +1,499 @@
+# 🚌 THIẾT KẾ KIẾN TRÚC MVP - HỆ THỐNG DRT
+
+> **Phiên bản**: MVP Demo v1.0
+> **Mục tiêu**: Demo thuật toán định tuyến Bước 1 — Đơn vùng, điểm đón/trả tự do, không hẹn giờ
+> **Tech Stack**: Spring Boot 4.0.6 (Java 21) + React 19 (Vite + TypeScript)
+
+---
+
+## 1. TỔNG QUAN KIẾN TRÚC
+
+```mermaid
+graph TB
+    subgraph Frontend["Frontend - React 19 + Vite"]
+        UI_MAP["Bản đồ tương tác<br/>(Leaflet/MapLibre)"]
+        UI_BOOK["Form đặt chuyến"]
+        UI_TRACK["Theo dõi xe realtime"]
+        UI_ADMIN["Dashboard điều hành"]
+    end
+
+    subgraph Backend["Backend - Spring Boot 4.0.6"]
+        API["REST API Layer"]
+        SVC_BOOKING["Booking Service"]
+        SVC_ROUTE["Routing Engine"]
+        SVC_VEHICLE["Vehicle Service"]
+        SVC_STOP["Virtual Stop Service"]
+        WS["WebSocket Server"]
+    end
+
+    subgraph Data["Data Layer"]
+        DB["PostgreSQL + PostGIS"]
+        CACHE["In-Memory Cache"]
+    end
+
+    Frontend -->|HTTP REST| API
+    Frontend -->|WebSocket| WS
+    API --> SVC_BOOKING
+    API --> SVC_VEHICLE
+    API --> SVC_STOP
+    SVC_BOOKING --> SVC_ROUTE
+    SVC_ROUTE --> DB
+    SVC_VEHICLE --> DB
+    WS --> SVC_VEHICLE
+    SVC_ROUTE --> CACHE
+```
+
+### Scope MVP (Thuật toán Bước 1)
+- ❌ Không hẹn giờ — chỉ gọi xe ngay (on-demand)
+- ❌ Không ràng buộc điểm dừng cố định
+- ❌ Không tích hợp đa vùng
+- ✅ Tối ưu đơn vùng, điểm đón/trả tự do
+- ✅ Ghép khách (ride-pooling) trên cùng xe
+- ✅ Tối ưu tĩnh + động (chèn khách mới vào tuyến đang chạy)
+
+---
+
+## 2. CÔNG NGHỆ & THƯ VIỆN
+
+### 2.1 Backend (Spring Boot)
+
+| Thư viện | Mục đích | Maven Artifact |
+|----------|----------|----------------|
+| Spring Boot Starter Web | REST API | `spring-boot-starter-webmvc` |
+| Spring Boot Starter WebSocket | Realtime tracking | `spring-boot-starter-websocket` |
+| Spring Data JPA | ORM / Repository | `spring-boot-starter-data-jpa` |
+| PostgreSQL Driver | Database | `org.postgresql:postgresql` |
+| Hibernate Spatial | Xử lý dữ liệu GIS | `org.hibernate.orm:hibernate-spatial` |
+| SpringDoc OpenAPI | Swagger API docs | `springdoc-openapi-starter-webmvc-ui` |
+| Lombok | Reduce boilerplate | `org.projectlombok:lombok` |
+| MapStruct | DTO mapping | `org.mapstruct:mapstruct` |
+| JGraphT | Thuật toán đồ thị (TSP/VRP) | `org.jgrapht:jgrapht-core` |
+| Spring Boot DevTools | Hot reload | `spring-boot-devtools` |
+
+### 2.2 Frontend (React + Vite)
+
+| Thư viện | Mục đích |
+|----------|----------|
+| `react-leaflet` + `leaflet` | Bản đồ tương tác (OpenStreetMap) |
+| `react-router-dom` | Routing SPA |
+| `axios` | HTTP client |
+| `@stomp/stompjs` + `sockjs-client` | WebSocket client |
+| `zustand` | State management (nhẹ, đơn giản) |
+| `react-hot-toast` | Notifications |
+| `lucide-react` | Icon library |
+| `recharts` | Dashboard charts |
+| `dayjs` | Date/time utility |
+
+---
+
+## 3. THIẾT KẾ DATABASE (PostgreSQL + PostGIS)
+
+```mermaid
+erDiagram
+    SERVICE_AREA {
+        bigint id PK
+        varchar name
+        geometry boundary "POLYGON - PostGIS"
+        boolean active
+    }
+
+    VIRTUAL_STOP {
+        bigint id PK
+        varchar name
+        geometry location "POINT - PostGIS"
+        bigint area_id FK
+    }
+
+    VEHICLE {
+        bigint id PK
+        varchar plate_number
+        int capacity
+        varchar status "IDLE|EN_ROUTE|FULL"
+        geometry current_location "POINT"
+        bigint area_id FK
+    }
+
+    PASSENGER {
+        bigint id PK
+        varchar name
+        varchar phone
+        varchar email
+    }
+
+    BOOKING {
+        bigint id PK
+        bigint passenger_id FK
+        geometry pickup_coord "POINT"
+        geometry dropoff_coord "POINT"
+        bigint pickup_stop_id FK
+        bigint dropoff_stop_id FK
+        varchar status "PENDING|CONFIRMED|PICKED_UP|COMPLETED|CANCELLED"
+        timestamp requested_at
+        timestamp eta_pickup
+        timestamp eta_dropoff
+        bigint vehicle_id FK
+        int route_order
+    }
+
+    ROUTE {
+        bigint id PK
+        bigint vehicle_id FK
+        jsonb stop_sequence "Ordered list of stops"
+        jsonb eta_list "ETA per stop"
+        varchar status "ACTIVE|COMPLETED"
+        timestamp created_at
+    }
+
+    SERVICE_AREA ||--o{ VIRTUAL_STOP : contains
+    SERVICE_AREA ||--o{ VEHICLE : operates_in
+    PASSENGER ||--o{ BOOKING : creates
+    VEHICLE ||--o{ BOOKING : assigned_to
+    VEHICLE ||--o{ ROUTE : has
+    VIRTUAL_STOP ||--o{ BOOKING : pickup_at
+    VIRTUAL_STOP ||--o{ BOOKING : dropoff_at
+```
+
+---
+
+## 4. THUẬT TOÁN ĐỊNH TUYẾN BƯỚC 1
+
+### 4.1 Luồng xử lý chính
+
+```
+[Hành khách gửi request] → pickup_coord, dropoff_coord
+        │
+        ▼
+[1. Map Virtual Stop] → Tìm virtual stop gần nhất (< 100m) cho pickup & dropoff
+        │
+        ▼
+[2. Tìm xe phù hợp] → Xe trong vùng, còn capacity, đang IDLE hoặc EN_ROUTE
+        │                 Ưu tiên: xe gần pickup_stop nhất
+        ▼
+[3. Kiểm tra capacity] → current_passengers + 1 <= max_capacity?
+        │                   Nếu KHÔNG → reject hoặc chuyển xe khác
+        ▼
+[4. Tính insertion cost] → Với xe EN_ROUTE: tính chi phí chèn stop mới
+        │                    vào tuyến hiện tại (nearest insertion heuristic)
+        ▼
+[5. Tối ưu tuyến] → Sắp xếp lại sequence để minimize tổng distance/time
+        │              Ràng buộc: pickup(i) luôn trước dropoff(i)
+        ▼
+[6. Tính ETA] → Distance / avg_speed → ETA cho từng stop
+        │
+        ▼
+[7. Xác nhận] → Gửi ETA cho hành khách → Chờ confirm → Lưu booking
+```
+
+### 4.2 Thuật toán chi tiết (Nearest Insertion Heuristic)
+
+```java
+// Pseudocode cho insertion algorithm
+function insertPassenger(route, pickupStop, dropoffStop):
+    bestCost = INFINITY
+    bestPickupIdx = -1
+    bestDropoffIdx = -1
+
+    // Thử tất cả vị trí chèn hợp lệ
+    for i = 0 to route.size():
+        for j = i+1 to route.size()+1:
+            // Ràng buộc: pickup trước dropoff
+            cost = calculateInsertionCost(route, pickupStop, i, dropoffStop, j)
+            if cost < bestCost AND capacityOK(route, i, j):
+                bestCost = cost
+                bestPickupIdx = i
+                bestDropoffIdx = j
+
+    route.insert(bestPickupIdx, pickupStop)
+    route.insert(bestDropoffIdx, dropoffStop)
+    return route
+```
+
+### 4.3 Tính khoảng cách
+
+MVP sử dụng **Haversine formula** để tính khoảng cách giữa 2 toạ độ GPS. Phiên bản sau có thể tích hợp OSRM/GraphHopper cho routing thực tế trên đường.
+
+---
+
+## 5. CẤU TRÚC THƯ MỤC
+
+### 5.1 Backend
+
+```
+back-end/core-service/src/main/java/com/dac/drt/
+├── CoreServiceApplication.java          # Main class (đã có)
+├── config/
+│   ├── WebSocketConfig.java             # STOMP WebSocket config
+│   ├── CorsConfig.java                  # CORS cho frontend
+│   └── OpenApiConfig.java              # Swagger config
+├── domain/
+│   ├── entity/
+│   │   ├── ServiceArea.java
+│   │   ├── VirtualStop.java
+│   │   ├── Vehicle.java
+│   │   ├── Passenger.java
+│   │   ├── Booking.java
+│   │   └── Route.java
+│   └── enums/
+│       ├── BookingStatus.java
+│       └── VehicleStatus.java
+├── repository/
+│   ├── ServiceAreaRepository.java
+│   ├── VirtualStopRepository.java
+│   ├── VehicleRepository.java
+│   ├── PassengerRepository.java
+│   ├── BookingRepository.java
+│   └── RouteRepository.java
+├── service/
+│   ├── BookingService.java              # Xử lý đặt chuyến
+│   ├── RoutingService.java              # Thuật toán định tuyến
+│   ├── VehicleService.java              # Quản lý xe
+│   ├── VirtualStopService.java          # Quản lý điểm dừng ảo
+│   └── EtaService.java                 # Tính ETA
+├── algorithm/
+│   ├── NearestInsertionSolver.java      # Thuật toán chèn tối ưu
+│   ├── VehicleSelector.java             # Chọn xe phù hợp
+│   ├── VirtualStopMapper.java           # Map toạ độ → virtual stop
+│   └── HaversineCalculator.java         # Tính khoảng cách GPS
+├── controller/
+│   ├── BookingController.java           # POST /api/bookings
+│   ├── VehicleController.java           # GET/PUT /api/vehicles
+│   ├── ServiceAreaController.java       # GET /api/areas
+│   ├── VirtualStopController.java       # GET /api/stops
+│   └── DashboardController.java         # GET /api/dashboard/stats
+├── dto/
+│   ├── request/
+│   │   ├── BookingRequest.java
+│   │   └── VehicleLocationUpdate.java
+│   └── response/
+│       ├── BookingResponse.java
+│       ├── RouteResponse.java
+│       ├── EtaResponse.java
+│       └── DashboardStats.java
+└── websocket/
+    └── VehicleTrackingHandler.java      # Broadcast vị trí xe
+```
+
+### 5.2 Frontend
+
+```
+font-end/web-app/web-app/src/
+├── main.tsx                             # Entry point (đã có)
+├── App.tsx                              # Root component + Router
+├── index.css                            # Global styles
+├── api/
+│   ├── axiosClient.ts                   # Axios instance + interceptors
+│   ├── bookingApi.ts                    # Booking endpoints
+│   ├── vehicleApi.ts                    # Vehicle endpoints
+│   └── areaApi.ts                       # Area & stops endpoints
+├── components/
+│   ├── layout/
+│   │   ├── Sidebar.tsx                  # Navigation sidebar
+│   │   ├── Header.tsx                   # Top bar
+│   │   └── MainLayout.tsx              # Layout wrapper
+│   ├── map/
+│   │   ├── DrtMap.tsx                   # Bản đồ chính (Leaflet)
+│   │   ├── VehicleMarker.tsx            # Icon xe trên bản đồ
+│   │   ├── StopMarker.tsx              # Icon điểm dừng ảo
+│   │   ├── RoutePolyline.tsx           # Vẽ tuyến đường
+│   │   └── PickupDropoffSelector.tsx   # Chọn điểm đón/trả trên map
+│   ├── booking/
+│   │   ├── BookingForm.tsx              # Form đặt chuyến
+│   │   ├── BookingCard.tsx              # Card hiển thị booking
+│   │   └── BookingList.tsx             # Danh sách bookings
+│   └── dashboard/
+│       ├── StatsCard.tsx                # Card thống kê
+│       ├── VehicleTable.tsx             # Bảng danh sách xe
+│       └── CapacityChart.tsx           # Biểu đồ capacity
+├── pages/
+│   ├── PassengerPage.tsx                # Trang đặt chuyến (hành khách)
+│   ├── OperatorDashboard.tsx            # Dashboard điều hành
+│   └── MapMonitorPage.tsx              # Giám sát bản đồ realtime
+├── store/
+│   ├── useBookingStore.ts               # Zustand store - bookings
+│   ├── useVehicleStore.ts               # Zustand store - vehicles
+│   └── useMapStore.ts                   # Zustand store - map state
+├── hooks/
+│   ├── useWebSocket.ts                  # Hook kết nối WebSocket
+│   └── useGeolocation.ts               # Hook lấy vị trí GPS
+├── types/
+│   └── index.ts                         # TypeScript interfaces
+└── utils/
+    ├── constants.ts                     # API URLs, config
+    └── geo.ts                           # Haversine, format coords
+```
+
+---
+
+## 6. API ENDPOINTS (REST)
+
+### 6.1 Booking API
+
+| Method | Endpoint | Mô tả |
+|--------|----------|--------|
+| `POST` | `/api/bookings` | Tạo booking mới (pickup/dropoff coords) |
+| `GET` | `/api/bookings/{id}` | Lấy chi tiết booking + ETA |
+| `PUT` | `/api/bookings/{id}/confirm` | Hành khách xác nhận |
+| `PUT` | `/api/bookings/{id}/cancel` | Huỷ booking |
+| `GET` | `/api/bookings?status=PENDING` | Lọc bookings theo status |
+
+### 6.2 Vehicle API
+
+| Method | Endpoint | Mô tả |
+|--------|----------|--------|
+| `GET` | `/api/vehicles` | Danh sách tất cả xe |
+| `GET` | `/api/vehicles/{id}` | Chi tiết xe + tuyến hiện tại |
+| `PUT` | `/api/vehicles/{id}/location` | Cập nhật vị trí GPS |
+| `PUT` | `/api/vehicles/{id}/status` | Cập nhật trạng thái |
+
+### 6.3 Area & Stops API
+
+| Method | Endpoint | Mô tả |
+|--------|----------|--------|
+| `GET` | `/api/areas` | Danh sách vùng dịch vụ |
+| `GET` | `/api/areas/{id}/stops` | Điểm dừng ảo trong vùng |
+| `POST` | `/api/areas/{id}/generate-stops` | Sinh virtual stops (k-means) |
+
+### 6.4 Dashboard API
+
+| Method | Endpoint | Mô tả |
+|--------|----------|--------|
+| `GET` | `/api/dashboard/stats` | Thống kê tổng quan |
+| `GET` | `/api/dashboard/routes/active` | Tuyến đang hoạt động |
+
+### 6.5 WebSocket
+
+| Destination | Mô tả |
+|-------------|--------|
+| `/topic/vehicles` | Broadcast vị trí xe realtime |
+| `/topic/bookings/{id}` | Cập nhật trạng thái booking |
+
+---
+
+## 7. CÁC MÀN HÌNH MVP
+
+### 7.1 Trang Hành khách (Passenger Page)
+- Bản đồ full-screen với các virtual stops được đánh dấu
+- Click trên map để chọn điểm đón / điểm trả
+- Form nhập thông tin → Gửi booking → Nhận ETA
+- Hiển thị tuyến xe trên bản đồ sau khi confirm
+
+### 7.2 Dashboard Điều hành (Operator Dashboard)
+- Bản đồ giám sát: vị trí xe realtime, tuyến đường, điểm dừng
+- Bảng danh sách xe: trạng thái, capacity, số khách
+- Bảng bookings: pending, confirmed, completed
+- Thống kê: tổng bookings, tỷ lệ lấp đầy, avg ETA
+
+### 7.3 Bản đồ Giám sát (Map Monitor)
+- Realtime vehicle tracking qua WebSocket
+- Hiển thị tuyến đường tối ưu
+- Highlight khi có booking mới / xe thay đổi tuyến
+
+---
+
+## 8. KẾ HOẠCH TRIỂN KHAI TỪNG BƯỚC
+
+### Phase 1: Foundation (Backend)
+1. Cấu hình PostgreSQL + PostGIS + JPA + Hibernate Spatial
+2. Tạo entities, repositories, enums
+3. Seed data: 1 service area, ~20 virtual stops, 3 vehicles
+4. CORS config cho frontend
+
+### Phase 2: Thuật toán lõi
+5. `HaversineCalculator` — tính khoảng cách
+6. `VirtualStopMapper` — map coord → nearest stop
+7. `VehicleSelector` — chọn xe phù hợp
+8. `NearestInsertionSolver` — thuật toán chèn tối ưu
+9. `EtaService` — tính ETA
+10. `RoutingService` — orchestrate toàn bộ flow
+
+### Phase 3: API Layer
+11. `BookingController` + `BookingService`
+12. `VehicleController` + `VehicleService`
+13. `ServiceAreaController` + `VirtualStopService`
+14. `DashboardController`
+15. WebSocket config + `VehicleTrackingHandler`
+
+### Phase 4: Frontend Foundation
+16. Install dependencies (leaflet, zustand, axios, router...)
+17. Layout: Sidebar + Header + MainLayout
+18. Routing: 3 pages (Passenger, Dashboard, MapMonitor)
+19. API client setup (axiosClient.ts)
+20. TypeScript types
+
+### Phase 5: Frontend Features
+21. `DrtMap` + `VehicleMarker` + `StopMarker`
+22. `BookingForm` + `PickupDropoffSelector`
+23. WebSocket hook + realtime vehicle tracking
+24. Dashboard stats + charts
+25. Booking list + status tracking
+
+### Phase 6: Integration & Polish
+26. End-to-end test: đặt chuyến → routing → ETA → confirm
+27. Seed demo data cho presentation
+28. UI polish: animations, responsive, dark mode
+
+---
+
+## 9. DEMO DATA (Seed)
+
+Cho MVP demo, seed data mẫu tại **khu vực Hà Nội**:
+
+- **1 Service Area**: Khu vực Cầu Giấy - Thanh Xuân (polygon)
+- **20 Virtual Stops**: Phân bố đều trong vùng (pre-generated)
+- **3 Vehicles**: Xe 7 chỗ (capacity = 6 khách)
+- **5 Passengers**: Tài khoản test
+
+---
+
+## 10. CẤU HÌNH MÔI TRƯỜNG
+
+### Backend (`application.yaml`)
+```yaml
+server:
+  port: 8080
+
+spring:
+  application:
+    name: core-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/drt_db
+    username: drt_user
+    password: drt_pass
+  jpa:
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        dialect: org.hibernate.spatial.dialect.postgis.PostgisPG10Dialect
+
+drt:
+  algorithm:
+    max-walking-distance-meters: 100
+    avg-speed-kmh: 30
+    max-detour-minutes: 15
+```
+
+### Frontend (`vite.config.ts`)
+```typescript
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 3000,
+    proxy: {
+      '/api': 'http://localhost:8080',
+      '/ws': { target: 'ws://localhost:8080', ws: true }
+    }
+  }
+})
+```
+
+---
+
+## Open Questions
+
+> [!IMPORTANT]
+> 1. **Database**: Bạn đã cài PostgreSQL + PostGIS chưa? Hay muốn dùng H2 in-memory cho demo nhanh?
+> 2. **Bản đồ**: Dùng OpenStreetMap (miễn phí) hay có API key Google Maps/Mapbox?
+> 3. **Demo area**: Dùng khu vực Hà Nội hay địa điểm khác?
+> 4. **Authentication**: MVP có cần đăng nhập không hay bỏ qua cho đơn giản?
+> 5. **Docker**: Có muốn cấu hình Docker Compose (PostgreSQL + Backend + Frontend) không?

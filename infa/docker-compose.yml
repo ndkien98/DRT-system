@@ -1,0 +1,67 @@
+version: '3.9'
+
+services:
+  # =============================================
+  # PostgreSQL + PostGIS
+  # =============================================
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: drt-postgres
+    environment:
+      POSTGRES_DB: drt_db
+      POSTGRES_USER: drt_user
+      POSTGRES_PASSWORD: drt_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d
+    networks:
+      - drt-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U drt_user -d drt_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # =============================================
+  # Backend - Spring Boot
+  # =============================================
+  core-service:
+    build:
+      context: ../back-end/core-service
+      dockerfile: Dockerfile
+    container_name: drt-core-service
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/drt_db
+      SPRING_DATASOURCE_USERNAME: drt_user
+      SPRING_DATASOURCE_PASSWORD: drt_pass
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - drt-network
+
+  # =============================================
+  # Frontend - React + Vite
+  # =============================================
+  web-app:
+    build:
+      context: ../font-end/web-app/web-app
+      dockerfile: Dockerfile
+    container_name: drt-web-app
+    ports:
+      - "3000:80"
+    depends_on:
+      - core-service
+    networks:
+      - drt-network
+
+volumes:
+  postgres_data:
+
+networks:
+  drt-network:
+    driver: bridge
